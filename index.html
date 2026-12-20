@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="th" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NMAX 2024 Fuel & Trip Tracker</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Noto Sans Thai"', 'Inter', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    html, body {
+      background-color: #070b14;
+      color: #f1f5f9;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .num {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .card {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+      backdrop-filter: blur(10px);
+    }
+    input[type="number"]::-webkit-inner-spin-button,
+    input[type="number"]::-webkit-outer-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+    input[type="number"] { -moz-appearance: textfield; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <!-- Single Root Container: All DOM & Events are namespaced here -->
+  <div id="nmax_v3_root" class="min-h-screen flex flex-col pb-8"></div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+    import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+    import { initializeFirestore, getFirestore, persistentLocalCache, doc, onSnapshot, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+    const app = initializeApp({
+      apiKey: "AIzaSyBNRPTfWYvMVSOblBLjXvUBAQNBSVAnNw8",
+      authDomain: "nmax-bfb11.firebaseapp.com",
+      projectId: "nmax-bfb11",
+      storageBucket: "nmax-bfb11.firebasestorage.app",
+      messagingSenderId: "42083072100",
+      appId: "1:42083072100:web:915d9cbad9febdcc380771"
+    });
+    const auth = getAuth(app);
+    let db;
+    try { db = initializeFirestore(app, { localCache: persistentLocalCache() }); }
+    catch (_) { db = getFirestore(app); }
+    const ref = (uid) => doc(db, 'users', uid, 'app', 'state');
+
+    window.nmaxFB = {
+      onUser: (cb) => onAuthStateChanged(auth, cb),
+      signIn: (email, pw) => signInWithEmailAndPassword(auth, email, pw),
+      signOutUser: () => signOut(auth),
+      watch: (uid, cb) => onSnapshot(
+        ref(uid),
+        (snap) => cb(snap.exists() ? snap.data() : null, snap.metadata.hasPendingWrites),
+        (err) => cb(undefined, false, err)
+      ),
+      push: (uid, data) => setDoc(ref(uid), data),
+    };
+    window.dispatchEvent(new Event('nmax-fb-ready'));
+  </script>
+
+  <script>
+  (() => {
+    'use strict';
+
+    const ROOT_ID = 'nmax_v3_root';
+    const STORAGE_KEY = 'nmax_fuel_v3';
+    const TANK_CAP = 7.1;
+
+    // =========================================================================
+    // 1. EXACT RATIONAL (BigInt) ARITHMETIC FOR ZERO INTERMEDIATE DRIFT
+    // =========================================================================
+    function bigGcd(a, b) {
+      a = a < 0n ? -a : a;
+      b = b < 0n ? -b : b;
+      while (b !== 0n) {
+        const t = a % b;
+        a = b;
+        b = t;
+      }
+      return a === 0n ? 1n : a;
+    }
+
+    class Rat {
+      constructor(num, den = 1n) {
+        if (den === 0n) throw new Error('Division by zero');
+        if (den < 0n) { num = -num; den = -den; }
+        const g = bigGcd(num, den);
+        this.n = num / g;
+        this.d = den / g;
+      }
+      static fromNumber(val) {
+        if (typeof val === 'bigint') return new Rat(val, 1n);
+        const s = String(val).trim();
+        if (!s || !Number.isFinite(Number(s))) return new Rat(0n, 1n);
+        return Rat.fromDecimalString(s);
+      }
+      static fromDecimalString(str) {
+        const cleaned = str.replace(/,/g, '').trim();
+        const match = cleaned.match(/^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/);
+        if (!match) return new Rat(0n, 1n);
+        const sign = match[1] === '-' ? -1n : 1n;
+        const intPart = match[2];
+        const fracPart = match[3] || '';
+        const exp = match[4] ? parseInt(match[4], 10) : 0;
+        const digits = BigInt(intPart + fracPart) * sign;
+        const scale = fracPart.length - exp;
+        if (scale >= 0) {
+          return new Rat(digits, 10n ** BigInt(scale));
+        }
+        return new Rat(digits * (10n ** BigInt(-scale)), 1n);
+      }
+      add(o) { return new Rat(this.n * o.d + o.n * this.d, this.d * o.d); }
+      sub(o) { return new Rat(this.n * o.d - o.n * this.d, this.d * o.d); }
+      mul(o) { return new Rat(this.n * o.n, this.d * o.d); }
+      div(o) { return new Rat(this.n * o.d, this.d * o.n); }
+      max(o) { return this.n * o.d >= o.n * this.d ? this : o; }
+      min(o) { return this.n * o.d <= o.n * this.d ? this : o; }
+      toNumber() {
+        // High-precision conversion to JS Number for charts/formatting
+        const scale = 15;
+        const scaled = (this.n * (10n ** BigInt(scale))) / this.d;
+        return Number(scaled) / (10 ** scale);
+      }
+      toFixedStr(decimals) {
+        const neg = this.n < 0n;
+        const absN = neg ? -this.n : this.n;
+        const factor = 10n ** BigInt(decimals);
+        // Round half up
+        const scaled = (absN * factor * 2n + this.d) / (2n * this.d);
+        const intPart = scaled / factor;
+        const fracPart = (scaled % factor).toString().padStart(decimals, '0');
+        return `${neg ? '-' : ''}${intPart.toString()}.${fracPart}`;
+      }
+    }
+
+    // =========================================================================
+    // 2. DEFAULT STATE & PERSISTENCE (v3)
+    // =========================================================================
+    function localDateStr(d = new Date()) {
+      const y = d.getFullYear();
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const da = String(d.getDate()).padStart(2, '0');
+      return `${y}-${mo}-${da}`;
+    }
+
+    function createDefaultState() {
+      const today = localDateStr();
+      return {
+        version: 3,
+        bike: 'Yamaha NMAX 2024',
+        initialTank: '7.1',
+        rangeMode: 'avg', // 'avg' | 'latest'
+        historyFilter: 'all', // 'all' | 'trip' | 'money'
+        activeTab: 'overview', // 'overview' | 'record' | 'history'
+        showTolerance: false,
+        entries: [
+          {
+            id: 'v3-init-1',
+            date: today,
+            note: 'ทริป 1 (ตั้งต้น)',
+            dist: '185.9',
+            distErr: '0.05',
+            eff: '37.1',
+            effErr: '0.05',
+            expense: '0',
+            price: '0',
+          },
+          {
+            id: 'v3-init-2',
+            date: today,
+            note: 'เติมน้ำมัน 1',
+            dist: '0',
+            distErr: '0.05',
+            eff: '0',
+            effErr: '0.05',
+            expense: '80.00',
+            price: '30.06',
+          },
+        ],
+      };
+    }
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createDefaultState();
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.entries)) return createDefaultState();
+        return {
+          ...createDefaultState(),
+          ...parsed,
+          entries: parsed.entries,
+        };
+      } catch (_) {
+        return createDefaultState();
+      }
+    }
+
+    function saveLocalOnly(state) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (_) {
+        // Ignore storage quota errors in restricted sandboxes
+      }
+    }
+
+    function saveState(state) {
+      saveLocalOnly(state);
+      cloudPush();
+    }
+
+    let state = loadState();
+    const cloud = { ready: false, user: null, error: '', loginError: '' };
+    let loginEmail = '';
+    let lastSynced = '';
+    let unsubWatch = null;
+    let toastTimer = null;
+    let confirmResetPending = false;
+    let draft = {}; // ค่าที่กำลังกรอกในฟอร์มบันทึก (เก็บในหน่วยความจำเท่านั้น)
+
+    const toastSlot = document.createElement('div');
+    toastSlot.id = 'nmax_v3_toast_slot';
+    document.body.appendChild(toastSlot);
+
+    function showToast(msg) {
+      if (toastTimer) clearTimeout(toastTimer);
+      toastSlot.replaceChildren(
+        el('div', { class: 'fixed top-4 right-4 z-50 max-w-xs px-4 py-2.5 rounded-xl bg-slate-900 border border-cyan-500/50 text-cyan-200 text-xs shadow-xl' }, [msg])
+      );
+      toastTimer = setTimeout(() => { toastSlot.replaceChildren(); }, 3200);
+    }
+
+    // =========================================================================
+    // 3. STRICT INTERVAL METRICS ENGINE (NO DOUBLE-DIVISION BUG)
+    // =========================================================================
+    function computeMetrics(st) {
+      const zero = new Rat(0n, 1n);
+      const tankCap = Rat.fromDecimalString(String(TANK_CAP));
+      let remMin = Rat.fromDecimalString(String(st.initialTank ?? '7.1'));
+      let remMax = remMin;
+
+      let totalDistMin = zero;
+      let totalDistMax = zero;
+      let totalUsedMin = zero;
+      let totalUsedMax = zero;
+      let totalAdded = zero;
+      let totalExpense = zero;
+      let totalRefuelExpense = zero;
+      let tripCount = 0;
+
+      let sumNominalDist = zero;
+      let sumInvEffMin = zero; // sum(d_i / eff_min_i)
+      let sumInvEffMax = zero; // sum(d_i / eff_max_i)
+
+      let latestEffMin = new Rat(366n, 10n);
+      let latestEffMax = new Rat(376n, 10n);
+
+      const rows = st.entries.map((e, idx) => {
+        const dist = Rat.fromDecimalString(String(e.dist ?? '0'));
+        const distErr = Rat.fromDecimalString(String(e.distErr ?? '0.05'));
+        const eff = Rat.fromDecimalString(String(e.eff ?? '0'));
+        const effErr = Rat.fromDecimalString(String(e.effErr ?? '0.05'));
+        const expense = Rat.fromDecimalString(String(e.expense ?? '0'));
+        const price = Rat.fromDecimalString(String(e.price ?? '0'));
+
+        const hasTrip = dist.n > 0n && eff.n > 0n;
+        let dMin = zero, dMax = zero, eMin = zero, eMax = zero, usedMin = zero, usedMax = zero;
+
+        if (hasTrip) {
+          tripCount += 1;
+          dMin = dist.sub(distErr).max(zero);
+          dMax = dist.add(distErr);
+          eMin = eff.sub(effErr).max(new Rat(1n, 10000n));
+          eMax = eff.add(effErr);
+
+          // [dMin, dMax] / [eMin, eMax] => [dMin/eMax, dMax/eMin]
+          usedMin = dMin.div(eMax);
+          usedMax = dMax.div(eMin);
+
+          totalDistMin = totalDistMin.add(dMin);
+          totalDistMax = totalDistMax.add(dMax);
+          totalUsedMin = totalUsedMin.add(usedMin);
+          totalUsedMax = totalUsedMax.add(usedMax);
+
+          sumNominalDist = sumNominalDist.add(dist);
+          sumInvEffMin = sumInvEffMin.add(dist.div(eMin));
+          sumInvEffMax = sumInvEffMax.add(dist.div(eMax));
+
+          latestEffMin = eMin;
+          latestEffMax = eMax;
+        }
+
+        const hasRefuel = expense.n > 0n && price.n > 0n;
+        const addedFuel = hasRefuel ? expense.div(price) : zero;
+        totalAdded = totalAdded.add(addedFuel);
+        totalExpense = totalExpense.add(expense);
+        if (hasRefuel) totalRefuelExpense = totalRefuelExpense.add(expense);
+
+        // Next remaining tank interval: [prevMin - usedMax + added, prevMax - usedMin + added]
+        remMin = remMin.sub(usedMax).add(addedFuel);
+        remMax = remMax.sub(usedMin).add(addedFuel);
+        if (hasRefuel) {
+          remMin = remMin.min(tankCap);
+          remMax = remMax.min(tankCap);
+        }
+        if (hasRefuel && e.full === true) {
+          remMin = tankCap;
+          remMax = tankCap;
+        }
+
+        return {
+          ...e,
+          seq: idx + 1,
+          hasTrip,
+          hasRefuel,
+          dMin, dMax, eMin, eMax,
+          usedMin, usedMax,
+          addedFuel,
+          expense, price,
+          remMin, remMax,
+        };
+      });
+
+      // Overall average efficiency:
+      // For 1 trip, exact [36.60000, 37.60000]. For multiple trips, distance-weighted interval average.
+      let avgEffMin = latestEffMin;
+      let avgEffMax = latestEffMax;
+      if (tripCount === 1) {
+        const onlyTrip = rows.find((r) => r.hasTrip);
+        if (onlyTrip) {
+          avgEffMin = onlyTrip.eMin;
+          avgEffMax = onlyTrip.eMax;
+        }
+      } else if (tripCount > 1 && sumNominalDist.n > 0n && sumInvEffMin.n > 0n && sumInvEffMax.n > 0n) {
+        avgEffMin = sumNominalDist.div(sumInvEffMin);
+        avgEffMax = sumNominalDist.div(sumInvEffMax);
+      }
+
+      const activeEffMin = st.rangeMode === 'latest' ? latestEffMin : avgEffMin;
+      const activeEffMax = st.rangeMode === 'latest' ? latestEffMax : avgEffMax;
+
+      const rangeMin = remMin.max(zero).mul(activeEffMin);
+      const rangeMax = remMax.max(zero).mul(activeEffMax);
+
+      const hasAvgPrice = totalAdded.n > 0n;
+      const avgPrice = hasAvgPrice ? totalRefuelExpense.div(totalAdded) : zero;
+      const grossPerKmMin = totalDistMax.n > 0n ? totalUsedMin.mul(avgPrice).div(totalDistMax) : zero;
+      const grossPerKmMax = totalDistMin.n > 0n ? totalUsedMax.mul(avgPrice).div(totalDistMin) : zero;
+      const lastTrip = rows.slice().reverse().find((r) => r.hasTrip);
+      const latestPerKmMin = lastTrip && hasAvgPrice ? avgPrice.div(lastTrip.eMax) : zero;
+      const latestPerKmMax = lastTrip && hasAvgPrice ? avgPrice.div(lastTrip.eMin) : zero;
+      rows.forEach((r) => {
+        if (r.hasTrip && hasAvgPrice) {
+          r.costKmMin = avgPrice.div(r.eMax);
+          r.costKmMax = avgPrice.div(r.eMin);
+        }
+      });
+
+      return {
+        rows,
+        tripCount,
+        remMin, remMax,
+        totalDistMin, totalDistMax,
+        totalUsedMin, totalUsedMax,
+        totalAdded,
+        totalExpense,
+        avgEffMin, avgEffMax,
+        rangeMin, rangeMax,
+        hasAvgPrice, avgPrice,
+        grossPerKmMin, grossPerKmMax, latestPerKmMin, latestPerKmMax,
+      };
+    }
+
+    // =========================================================================
+    // 4. DOM BUILDERS (SAFE, NO DUPLICATE IDS, SINGLE ACTIVE VIEW)
+    // =========================================================================
+    function el(tag, attrs = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') node.className = v;
+        else if (k === 'dataset') {
+          for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = dv;
+        } else if (k.startsWith('on') && typeof v === 'function') {
+          node.addEventListener(k.slice(2).toLowerCase(), v);
+        } else {
+          node.setAttribute(k, v);
+        }
+      }
+      for (const child of children) {
+        if (child === null || child === undefined) continue;
+        node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+      return node;
+    }
+
+    function buildSvgChart(metrics) {
+      const points = [
+        { label: 'เริ่ม', min: Rat.fromDecimalString(state.initialTank).toNumber(), max: Rat.fromDecimalString(state.initialTank).toNumber() },
+        ...metrics.rows.map((r) => ({ label: `#${r.seq}`, min: r.remMin.toNumber(), max: r.remMax.toNumber() })),
+      ];
+      const w = 600, h = 160, padL = 36, padR = 12, padT = 14, padB = 24;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+      const allVals = points.flatMap((p) => [p.min, p.max, 0]);
+      const maxVal = Math.max(TANK_CAP, ...allVals);
+      const minVal = Math.min(0, ...allVals);
+      const span = Math.max(0.001, maxVal - minVal);
+
+      const xAt = (i) => padL + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
+      const yAt = (v) => padT + plotH - ((v - minVal) / span) * plotH;
+
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      svg.setAttribute('class', 'w-full h-40 select-none');
+
+      // Grid & Y labels
+      [0, 0.5, 1].forEach((t) => {
+        const val = minVal + span * t;
+        const y = yAt(val);
+        const line = document.createElementNS(svgNS, 'line');
+        line.setAttribute('x1', padL); line.setAttribute('x2', w - padR);
+        line.setAttribute('y1', y); line.setAttribute('y2', y);
+        line.setAttribute('stroke', 'rgba(148,163,184,0.16)');
+        line.setAttribute('stroke-dasharray', '3 3');
+        svg.appendChild(line);
+
+        const txt = document.createElementNS(svgNS, 'text');
+        txt.setAttribute('x', padL - 6); txt.setAttribute('y', y + 4);
+        txt.setAttribute('text-anchor', 'end');
+        txt.setAttribute('fill', '#94a3b8');
+        txt.setAttribute('font-size', '10');
+        txt.textContent = val.toFixed(1);
+        svg.appendChild(txt);
+      });
+
+      // Shaded interval band
+      const upper = points.map((p, i) => `${xAt(i)},${yAt(p.max)}`);
+      const lower = [...points].reverse().map((p, idx) => {
+        const i = points.length - 1 - idx;
+        return `${xAt(i)},${yAt(p.min)}`;
+      });
+      const poly = document.createElementNS(svgNS, 'polygon');
+      poly.setAttribute('points', [...upper, ...lower].join(' '));
+      poly.setAttribute('fill', 'rgba(34,211,238,0.18)');
+      svg.appendChild(poly);
+
+      // Upper & lower lines
+      const makePath = (pts, stroke) => {
+        const path = document.createElementNS(svgNS, 'path');
+        const d = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xAt(i)},${yAt(p)}`).join(' ');
+        path.setAttribute('d', d);
+        path.setAttribute('fill', 'none');
+        path.setAttribute('stroke', stroke);
+        path.setAttribute('stroke-width', '2');
+        return path;
+      };
+      svg.appendChild(makePath(points.map((p) => p.max), '#38bdf8'));
+      svg.appendChild(makePath(points.map((p) => p.min), '#22d3ee'));
+
+      // X labels
+      points.forEach((p, i) => {
+        if (points.length > 10 && i % Math.ceil(points.length / 8) !== 0 && i !== points.length - 1) return;
+        const txt = document.createElementNS(svgNS, 'text');
+        txt.setAttribute('x', xAt(i)); txt.setAttribute('y', h - 6);
+        txt.setAttribute('text-anchor', 'middle');
+        txt.setAttribute('fill', '#94a3b8');
+        txt.setAttribute('font-size', '10');
+        txt.textContent = p.label;
+        svg.appendChild(txt);
+      });
+
+      return svg;
+    }
+
+    function renderLoginView() {
+      const inputCls = 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm text-white focus:outline-none focus:border-cyan-400';
+      return el('div', { class: 'min-h-screen flex items-center justify-center px-4' }, [
+        el('form', { id: 'nmax_v3_login', class: 'card rounded-2xl p-6 w-full max-w-sm space-y-4' }, [
+          el('h1', { class: 'text-base font-bold text-white' }, ['NMAX 2024 Fuel & Trip Tracker']),
+          el('p', { class: 'text-xs text-slate-400' }, ['เข้าสู่ระบบเพื่อซิงค์ข้อมูล']),
+          el('input', { type: 'email', name: 'email', value: loginEmail, placeholder: 'อีเมล', autocomplete: 'username', required: '', class: inputCls }),
+          el('input', { type: 'password', name: 'password', placeholder: 'รหัสผ่าน', autocomplete: 'current-password', required: '', class: inputCls }),
+          cloud.loginError ? el('div', { class: 'text-xs text-rose-400' }, [cloud.loginError]) : null,
+          el('button', { type: 'submit', class: 'w-full py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 text-white font-bold text-sm' }, ['เข้าสู่ระบบ']),
+        ]),
+      ]);
+    }
+
+    function renderOverviewView(m) {
+      const remPct = Math.max(0, Math.min(100, (m.remMax.toNumber() / TANK_CAP) * 100));
+      const spread = m.remMax.sub(m.remMin).toFixedStr(5);
+      const costOk = m.hasAvgPrice && m.tripCount > 0;
+
+      return el('div', { class: 'space-y-4' }, [
+        // Tank card
+        el('div', { class: 'card rounded-2xl p-5 border-cyan-500/35' }, [
+          el('div', { class: 'flex items-center justify-between gap-2 mb-1' }, [
+            el('span', { class: 'text-xs text-slate-400 font-medium' }, ['น้ำมันคงเหลือในถังปัจจุบัน']),
+            el('span', { class: 'text-[10px] num px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30' }, ['ทศนิยม 5 ตำแหน่ง']),
+          ]),
+          el('div', { class: 'text-2xl sm:text-3xl font-bold text-cyan-300 num my-1.5' }, [
+            `${m.remMin.toFixedStr(5)} – ${m.remMax.toFixedStr(5)} `,
+            el('span', { class: 'text-sm font-sans font-normal text-slate-400' }, ['ลิตร']),
+          ]),
+          el('div', { class: 'w-full h-3 rounded-full bg-slate-950 border border-slate-800 overflow-hidden p-0.5 mt-3' }, [
+            el('div', {
+              class: 'h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all',
+              style: `width:${remPct.toFixed(1)}%`,
+            }),
+          ]),
+          el('div', { class: 'flex justify-between text-[11px] text-slate-400 mt-1.5' }, [
+            el('span', {}, ['ความกว้างช่วง: ', el('strong', { class: 'num text-slate-200' }, [spread]), ' ลิตร']),
+            el('span', {}, ['ความจุถัง: ', el('span', { class: 'num text-slate-300' }, [TANK_CAP.toFixed(2)]), ' ลิตร']),
+          ]),
+        ]),
+
+        // Remaining range (2 decimals)
+        el('div', { class: 'card rounded-2xl p-5 border-amber-500/30' }, [
+          el('div', { class: 'flex flex-wrap items-center justify-between gap-2 mb-2' }, [
+            el('span', { class: 'text-xs text-slate-300 font-medium' }, ['ระยะทางที่ยังขับได้อีก (ทศนิยม 2 ตำแหน่ง)']),
+            el('div', { class: 'inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[11px]' }, [
+              el('button', {
+                type: 'button',
+                dataset: { action: 'range-mode', mode: 'avg' },
+                class: `px-2.5 py-1 rounded-md font-medium ${state.rangeMode === 'avg' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'}`,
+              }, ['อิงค่าเฉลี่ยรวม']),
+              el('button', {
+                type: 'button',
+                dataset: { action: 'range-mode', mode: 'latest' },
+                class: `px-2.5 py-1 rounded-md font-medium ${state.rangeMode === 'latest' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'}`,
+              }, ['อิงทริปล่าสุด']),
+            ]),
+          ]),
+          el('div', { class: 'text-2xl sm:text-3xl font-bold text-amber-300 num my-1' }, [
+            `${m.rangeMin.toFixedStr(2)} – ${m.rangeMax.toFixedStr(2)} `,
+            el('span', { class: 'text-sm font-sans font-normal text-slate-400' }, ['กม.']),
+          ]),
+          el('p', { class: 'text-[11px] text-slate-400' }, ['ช่วง [คงเหลือต่ำสุด × อัตราต่ำสุด, คงเหลือสูงสุด × อัตราสูงสุด]']),
+        ]),
+
+        // Overall average fuel economy (5 decimals)
+        el('div', { class: 'card rounded-2xl p-5 border-blue-500/30' }, [
+          el('div', { class: 'flex items-center justify-between mb-1' }, [
+            el('span', { class: 'text-xs text-slate-300 font-medium' }, ['ค่าเฉลี่ยอัตราการกินน้ำมันรวมทุกทริป']),
+            el('span', { class: 'text-[10px] num px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300' }, [`${m.tripCount} ทริป`]),
+          ]),
+          el('div', { class: 'text-xl sm:text-2xl font-bold text-blue-300 num my-1.5' }, [
+            `${m.avgEffMin.toFixedStr(5)} – ${m.avgEffMax.toFixedStr(5)} `,
+            el('span', { class: 'text-xs font-sans font-normal text-slate-400' }, ['กม./ลิตร']),
+          ]),
+          el('div', { class: 'grid grid-cols-2 gap-2.5 mt-3 pt-3 border-t border-slate-800/80 text-xs' }, [
+            el('div', { class: 'bg-slate-950/70 rounded-xl p-2.5 border border-slate-800/70' }, [
+              el('div', { class: 'text-[10px] text-slate-400 mb-0.5' }, ['ระยะทางรวม (ช่วง)']),
+              el('div', { class: 'num font-semibold text-slate-200' }, [`${m.totalDistMin.toFixedStr(2)} – ${m.totalDistMax.toFixedStr(2)} กม.`]),
+            ]),
+            el('div', { class: 'bg-slate-950/70 rounded-xl p-2.5 border border-slate-800/70' }, [
+              el('div', { class: 'text-[10px] text-slate-400 mb-0.5' }, ['น้ำมันที่ใช้ไปรวม (ช่วง)']),
+              el('div', { class: 'num font-semibold text-slate-200' }, [`${m.totalUsedMin.toFixedStr(5)} – ${m.totalUsedMax.toFixedStr(5)} ล.`]),
+            ]),
+          ]),
+        ]),
+
+        // Fuel cost per km (gross)
+        el('div', { class: 'card rounded-2xl p-5 border-emerald-500/30' }, [
+          el('div', { class: 'flex items-center justify-between mb-1' }, [
+            el('span', { class: 'text-xs text-slate-300 font-medium' }, ['ต้นทุนน้ำมันต่อ กม.']),
+            el('span', { class: 'text-[10px] num px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300' }, [
+              m.hasAvgPrice ? `ราคาเฉลี่ย ${m.avgPrice.toFixedStr(2)} ฿/ล.` : 'ยังไม่มีข้อมูลราคา',
+            ]),
+          ]),
+          el('div', { class: 'text-xl sm:text-2xl font-bold text-emerald-300 num my-1.5' }, [
+            costOk ? `${m.grossPerKmMin.toFixedStr(4)} – ${m.grossPerKmMax.toFixedStr(4)} ` : '– ',
+            el('span', { class: 'text-xs font-sans font-normal text-slate-400' }, ['฿/กม. (รวมทุกทริป)']),
+          ]),
+          el('div', { class: 'text-[11px] text-slate-400' }, [
+            'ทริปล่าสุด: ',
+            el('strong', { class: 'num text-slate-200' }, [costOk ? `${m.latestPerKmMin.toFixedStr(4)} – ${m.latestPerKmMax.toFixedStr(4)}` : '–']),
+            ' ฿/กม.',
+          ]),
+        ]),
+
+        // Fuel expense
+        el('div', { class: 'card rounded-2xl p-5 flex items-center justify-between' }, [
+          el('span', { class: 'text-xs text-slate-300 font-medium' }, ['รายจ่ายค่าน้ำมันรวม']),
+          el('span', { class: 'num font-bold text-rose-400 text-xl' }, [`${m.totalExpense.toFixedStr(2)} ฿`]),
+        ]),
+
+        // SVG Trend Chart
+        el('div', { class: 'card rounded-2xl p-5' }, [
+          el('div', { class: 'flex items-center justify-between mb-2' }, [
+            el('span', { class: 'text-xs text-slate-300 font-medium' }, ['แนวโน้มน้ำมันคงเหลือ (Min – Max)']),
+            el('span', { class: 'text-[10px] text-slate-500' }, ['ลิตร']),
+          ]),
+          buildSvgChart(m),
+        ]),
+      ]);
+    }
+
+    function renderRecordView(m) {
+      const today = localDateStr();
+      const dv = (k, f) => (draft[k] !== undefined ? draft[k] : f);
+      return el('div', { class: 'card rounded-2xl p-5 space-y-4' }, [
+        el('div', { class: 'flex items-center justify-between gap-2' }, [
+          el('div', {}, [
+            el('h2', { class: 'text-base font-bold text-white' }, ['บันทึกทริป & เติมน้ำมัน']),
+            el('p', { class: 'text-xs text-slate-400' }, ['ฟอร์มเดียวจบ กรอกเฉพาะช่องที่มีข้อมูล']),
+          ]),
+          el('button', {
+            type: 'button',
+            dataset: { action: 'toggle-tol' },
+            class: 'text-xs text-cyan-400 hover:text-cyan-300 underline',
+          }, ['ปรับค่า ±']),
+        ]),
+
+        el('form', { id: 'nmax_v3_form', class: 'space-y-4' }, [
+          state.showTolerance
+            ? el('div', { class: 'grid grid-cols-2 gap-3 p-3 rounded-xl bg-slate-950/90 border border-cyan-500/30' }, [
+                el('div', {}, [
+                  el('label', { class: 'block text-[11px] text-slate-400 mb-1' }, ['± ระยะทาง (กม.)']),
+                  el('input', { type: 'number', step: 'any', name: 'distErr', value: dv('distErr', '0.05'), class: 'w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm num text-cyan-300' }),
+                ]),
+                el('div', {}, [
+                  el('label', { class: 'block text-[11px] text-slate-400 mb-1' }, ['± กินน้ำมัน (กม./ล.)']),
+                  el('input', { type: 'number', step: 'any', name: 'effErr', value: dv('effErr', '0.05'), class: 'w-full rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 text-sm num text-cyan-300' }),
+                ]),
+              ])
+            : null,
+
+          el('div', { class: 'grid grid-cols-2 gap-3' }, [
+            el('div', {}, [
+              el('label', { class: 'block text-xs text-blue-300 font-medium mb-1' }, ['1. ระยะทางทริป (กม.)']),
+              el('input', { type: 'number', step: 'any', min: '0', name: 'dist', value: dv('dist', ''), placeholder: 'เช่น 142.5', class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm num text-white focus:outline-none focus:border-cyan-400' }),
+            ]),
+            el('div', {}, [
+              el('label', { class: 'block text-xs text-blue-300 font-medium mb-1' }, ['2. กินน้ำมัน (กม./ลิตร)']),
+              el('input', { type: 'number', step: 'any', min: '0', name: 'eff', value: dv('eff', ''), placeholder: 'เช่น 38.4', class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm num text-white focus:outline-none focus:border-cyan-400' }),
+            ]),
+            el('div', {}, [
+              el('label', { class: 'block text-xs text-rose-300 font-medium mb-1' }, ['3. เติมน้ำมันกี่บาท (฿)']),
+              el('input', { type: 'number', step: 'any', min: '0', name: 'expense', value: dv('expense', ''), placeholder: '0.00', class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm num text-rose-300 focus:outline-none focus:border-rose-400' }),
+            ]),
+            el('div', {}, [
+              el('label', { class: 'block text-xs text-rose-300 font-medium mb-1' }, ['4. ราคาน้ำมัน/ลิตร (฿)']),
+              el('input', { type: 'number', step: 'any', min: '0', name: 'price', value: dv('price', ''), placeholder: 'เช่น 30.06', class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2.5 text-sm num text-white focus:outline-none focus:border-cyan-400' }),
+            ]),
+            el('label', { class: 'col-span-2 flex items-center gap-2 text-xs text-cyan-300 font-medium' }, [
+              el('input', { type: 'checkbox', name: 'full', ...(dv('full', false) ? { checked: '' } : {}), class: 'w-4 h-4 accent-cyan-400' }),
+              'เติมเต็มถัง (รีเซ็ตน้ำมันคงเหลือเป็น 7.10 ลิตรพอดี)',
+            ]),
+          ]),
+
+          el('div', { class: 'grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80' }, [
+            el('div', {}, [
+              el('label', { class: 'block text-[11px] text-slate-400 mb-1' }, ['วันที่']),
+              el('input', { type: 'date', name: 'date', value: dv('date', today), class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white' }),
+            ]),
+            el('div', {}, [
+              el('label', { class: 'block text-[11px] text-slate-400 mb-1' }, ['หมายเหตุ']),
+              el('input', { type: 'text', name: 'note', value: dv('note', ''), placeholder: 'เช่น ปตท. / วิ่งงาน', class: 'w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white' }),
+            ]),
+          ]),
+
+          el('div', { class: 'rounded-xl bg-cyan-950/30 border border-cyan-500/30 p-3.5 text-xs flex flex-wrap justify-between gap-2' }, [
+            el('span', { class: 'text-slate-300' }, ['คงเหลือปัจจุบัน:']),
+            el('span', { class: 'num text-cyan-300 font-semibold' }, [`${m.remMin.toFixedStr(5)} – ${m.remMax.toFixedStr(5)} ล.`]),
+          ]),
+
+          el('button', {
+            type: 'submit',
+            class: 'w-full py-3.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-bold text-sm shadow-lg shadow-cyan-600/20 transition',
+          }, ['บันทึกรายการ']),
+        ]),
+      ]);
+    }
+
+    function renderHistoryView(m) {
+      const filtered = m.rows.filter((r) => {
+        if (state.historyFilter === 'trip') return r.hasTrip;
+        if (state.historyFilter === 'money') return r.hasRefuel;
+        return true;
+      }).slice().reverse();
+
+      return el('div', { class: 'space-y-4' }, [
+        el('div', { class: 'card rounded-2xl p-4 space-y-3' }, [
+          el('div', { class: 'flex items-center justify-between' }, [
+            el('h2', { class: 'text-sm font-bold text-white' }, ['สำรองข้อมูล & ส่งออกไฟล์']),
+            el('span', { class: 'text-[10px] num text-slate-400' }, [STORAGE_KEY]),
+          ]),
+          el('div', { class: 'grid grid-cols-2 sm:grid-cols-4 gap-2' }, [
+            el('button', { type: 'button', dataset: { action: 'export-json' }, class: 'py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 text-xs font-medium' }, ['Export JSON']),
+            el('label', { class: 'cursor-pointer py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-blue-300 text-xs font-medium text-center' }, [
+              'Import JSON',
+              el('input', { type: 'file', accept: '.json', class: 'hidden', id: 'nmax_v3_import_file' }),
+            ]),
+            el('button', { type: 'button', dataset: { action: 'export-csv' }, class: 'py-2.5 px-3 rounded-xl bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-500/30 text-emerald-300 text-xs font-medium' }, ['Export CSV']),
+            el('button', { type: 'button', dataset: { action: 'reset-v3' }, class: 'py-2.5 px-3 rounded-xl bg-rose-950/40 hover:bg-rose-900/50 border border-rose-500/30 text-rose-300 text-xs font-medium' }, ['รีเซ็ตค่าเริ่มต้น (v3)']),
+          ]),
+          confirmResetPending
+            ? el('div', { class: 'flex items-center justify-between gap-2 p-3 rounded-xl bg-rose-950/70 border border-rose-500/50 text-xs' }, [
+                el('span', { class: 'text-rose-200' }, ['ยืนยันล้างข้อมูลและกลับไปเป็นค่าตั้งต้น v3?']),
+                el('div', { class: 'flex gap-2' }, [
+                  el('button', { type: 'button', dataset: { action: 'cancel-reset' }, class: 'px-3 py-1 rounded-lg bg-slate-800 text-slate-200' }, ['ยกเลิก']),
+                  el('button', { type: 'button', dataset: { action: 'confirm-reset' }, class: 'px-3 py-1 rounded-lg bg-rose-600 text-white font-semibold' }, ['ยืนยัน']),
+                ]),
+              ])
+            : null,
+        ]),
+
+        el('div', { class: 'flex flex-wrap items-center justify-between gap-2' }, [
+          el('div', { class: 'flex gap-1.5' }, [
+            ['all', 'ทั้งหมด'],
+            ['trip', 'ทริป'],
+            ['money', 'เติมน้ำมัน/เงิน'],
+          ].map(([key, label]) => el('button', {
+            type: 'button',
+            dataset: { action: 'filter', filter: key },
+            class: `px-3 py-1.5 rounded-lg text-xs font-medium border ${state.historyFilter === key ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-slate-900 text-slate-400 border-slate-800'}`,
+          }, [label]))),
+          el('button', {
+            type: 'button',
+            dataset: { action: 'delete-last' },
+            class: 'px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30',
+          }, ['ลบรายการล่าสุด']),
+        ]),
+
+        el('div', { class: 'space-y-2.5' }, filtered.length ? filtered.map((r) => el('div', { class: 'card rounded-xl p-4 space-y-1.5' }, [
+          el('div', { class: 'flex items-center justify-between text-xs' }, [
+            el('span', { class: 'font-bold text-white' }, [`#${r.seq} · ${r.note || 'รายการ'}`]),
+            el('span', { class: 'num text-slate-400' }, [r.date || '']),
+          ]),
+          r.hasTrip
+            ? el('div', { class: 'text-xs text-slate-300 num' }, [
+                `ระยะทาง ${r.dist} ± ${r.distErr} กม. · กินน้ำมัน ${r.eff} ± ${r.effErr} กม./ล. · ใช้ไป ${r.usedMin.toFixedStr(5)} – ${r.usedMax.toFixedStr(5)} ล.${r.costKmMin ? ` · ต้นทุน ${r.costKmMin.toFixedStr(4)} – ${r.costKmMax.toFixedStr(4)} ฿/กม.` : ''}`,
+              ])
+            : null,
+          r.hasRefuel
+            ? el('div', { class: 'text-xs text-slate-300 num' }, [
+                r.hasRefuel ? `เติม ${r.expense.toFixedStr(2)} ฿ @ ${r.price.toFixedStr(2)} (+${r.addedFuel.toFixedStr(5)} ล.)${r.full ? ' · เต็มถัง' : ''} ` : '',
+              ])
+            : null,
+          el('div', { class: 'text-[11px] text-cyan-300 num pt-1 border-t border-slate-800/70' }, [
+            `คงเหลือหลังรายการ: ${r.remMin.toFixedStr(5)} – ${r.remMax.toFixedStr(5)} ล.`,
+          ]),
+        ])) : [el('div', { class: 'card rounded-xl p-6 text-center text-xs text-slate-400' }, ['ไม่มีรายการในหมวดนี้'])]),
+      ]);
+    }
+
+    // =========================================================================
+    // 5. SINGLE RENDER LOOP (replaceChildren -> ZERO OVERLAP)
+    // =========================================================================
+    function render() {
+      const root = document.getElementById(ROOT_ID);
+      if (!root) return;
+
+      if (!cloud.ready) {
+        root.replaceChildren(el('div', { class: 'p-8 text-center text-slate-400 text-sm' }, [cloud.error || 'กำลังเชื่อมต่อ...']));
+        return;
+      }
+      if (!cloud.user) {
+        root.replaceChildren(renderLoginView());
+        return;
+      }
+
+      const metrics = computeMetrics(state);
+      const navItems = [
+        ['overview', 'ภาพรวม'],
+        ['record', 'บันทึก'],
+        ['history', 'ประวัติ'],
+      ];
+
+      const header = el('header', { class: 'sticky top-0 z-30 card border-x-0 border-t-0' }, [
+        el('div', { class: 'max-w-3xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3' }, [
+          el('div', {}, [
+            el('h1', { class: 'text-sm sm:text-base font-bold text-white leading-tight' }, ['NMAX 2024 Fuel & Trip Tracker']),
+            el('p', { class: 'text-[10px] text-slate-400 num' }, [
+              `Rational Interval v3 · ${cloud.user ? cloud.user.email : ''} · `,
+              el('button', { type: 'button', dataset: { action: 'logout' }, class: 'underline text-cyan-400' }, ['ออกจากระบบ']),
+            ]),
+          ]),
+          el('nav', { class: 'flex w-full sm:w-auto bg-slate-950 p-1 rounded-xl border border-slate-800' },
+            navItems.map(([key, label]) => el('button', {
+              type: 'button',
+              dataset: { action: 'tab', tab: key },
+              class: `flex-1 sm:flex-none px-4 py-1.5 rounded-lg text-xs font-semibold transition ${state.activeTab === key ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400 hover:text-white'}`,
+            }, [label]))
+          ),
+        ]),
+      ]);
+
+      const activeView =
+        state.activeTab === 'record' ? renderRecordView(metrics) :
+        state.activeTab === 'history' ? renderHistoryView(metrics) :
+        renderOverviewView(metrics);
+
+      const main = el('main', { id: 'nmax_v3_view_slot', class: 'flex-1 max-w-3xl w-full mx-auto px-4 pt-5' }, [activeView]);
+
+      root.replaceChildren(header, main);
+    }
+
+    // =========================================================================
+    // 6. EVENT DELEGATION (WORKS INSIDE SANDBOXED IFRAME / GOOGLE SITES)
+    // =========================================================================
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    const rootEl = document.getElementById(ROOT_ID);
+    rootEl.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+
+      if (action === 'tab') {
+        state.activeTab = btn.dataset.tab;
+        saveState(state);
+        render();
+      } else if (action === 'range-mode') {
+        state.rangeMode = btn.dataset.mode;
+        saveState(state);
+        render();
+      } else if (action === 'toggle-tol') {
+        state.showTolerance = !state.showTolerance;
+        render();
+      } else if (action === 'filter') {
+        state.historyFilter = btn.dataset.filter;
+        render();
+      } else if (action === 'delete-last') {
+        if (!state.entries.length) return;
+        state.entries.pop();
+        saveState(state);
+        render();
+        showToast('ลบรายการล่าสุดแล้ว');
+      } else if (action === 'reset-v3') {
+        confirmResetPending = true;
+        render();
+      } else if (action === 'cancel-reset') {
+        confirmResetPending = false;
+        render();
+      } else if (action === 'confirm-reset') {
+        confirmResetPending = false;
+        state = createDefaultState();
+        draft = {};
+        saveState(state);
+        render();
+        showToast('รีเซ็ตเป็นค่าเริ่มต้น (v3) แล้ว');
+      } else if (action === 'logout') {
+        window.nmaxFB.signOutUser();
+      } else if (action === 'export-json') {
+        downloadFile(`nmax_v3_backup_${localDateStr()}.json`, JSON.stringify(state, null, 2), 'application/json');
+        showToast('ส่งออก JSON สำเร็จ');
+      } else if (action === 'export-csv') {
+        const m = computeMetrics(state);
+        const header = ['seq', 'date', 'note', 'dist', 'distErr', 'eff', 'effErr', 'expense', 'price', 'remMin_5', 'remMax_5', 'full'].join(',');
+        const lines = m.rows.map((r) => [
+          r.seq, r.date, `"${(r.note || '').replace(/"/g, '""')}"`,
+          r.dist, r.distErr, r.eff, r.effErr, r.expense, r.price,
+          r.remMin.toFixedStr(5), r.remMax.toFixedStr(5), r.full ? 1 : 0,
+        ].join(','));
+        downloadFile(`nmax_v3_trips_${localDateStr()}.csv`, '\uFEFF' + [header, ...lines].join('\n'), 'text/csv;charset=utf-8;');
+        showToast('ส่งออก CSV สำเร็จ');
+      }
+    });
+
+    const recordDraft = (ev) => {
+      const t = ev.target;
+      if (t && t.form && t.form.id === 'nmax_v3_form' && t.name) draft[t.name] = t.type === 'checkbox' ? t.checked : t.value;
+    };
+    rootEl.addEventListener('input', recordDraft);
+    rootEl.addEventListener('change', recordDraft);
+
+    rootEl.addEventListener('submit', (ev) => {
+      if (ev.target && ev.target.id === 'nmax_v3_form') {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        const dist = String(fd.get('dist') || '0').trim() || '0';
+        const eff = String(fd.get('eff') || '0').trim() || '0';
+        const expense = String(fd.get('expense') || '0').trim() || '0';
+        const price = String(fd.get('price') || '0').trim() || '0';
+        const distErr = String(fd.get('distErr') ?? draft.distErr ?? '0.05').trim() || '0.05';
+        const effErr = String(fd.get('effErr') ?? draft.effErr ?? '0.05').trim() || '0.05';
+        const full = fd.get('full') !== null;
+        const date = String(fd.get('date') || localDateStr());
+        const note = String(fd.get('note') || '').trim() || (Number(dist) > 0 ? `ทริป ${state.entries.length + 1}` : 'เติมน้ำมัน');
+
+        if ((Number(dist) > 0) !== (Number(eff) > 0)) {
+          showToast('ระยะทางกับอัตรากินน้ำมัน (กม./ลิตร) ต้องกรอกคู่กัน');
+          return;
+        }
+        if ((Number(expense) > 0) !== (Number(price) > 0)) {
+          showToast('ยอดเติม (฿) กับราคาน้ำมัน/ลิตร ต้องกรอกคู่กัน');
+          return;
+        }
+        if (full && !(Number(expense) > 0 && Number(price) > 0)) {
+          showToast('เติมเต็มถัง ต้องกรอกยอดเติม (฿) และราคา/ลิตรด้วย');
+          return;
+        }
+        if (Number(dist) <= 0 && Number(expense) <= 0) {
+          showToast('กรอกระยะทาง หรือยอดเงินอย่างน้อย 1 ช่อง');
+          return;
+        }
+
+        state.entries.push({
+          id: `v3-${Date.now()}`,
+          date, note, dist, distErr, eff, effErr, expense, price, full,
+        });
+        saveState(state);
+        draft = {};
+        state.activeTab = 'overview';
+        render();
+        showToast('บันทึกรายการและคำนวณช่วงใหม่แล้ว');
+      }
+    });
+
+    rootEl.addEventListener('change', (ev) => {
+      const inp = ev.target;
+      if (!inp || inp.id !== 'nmax_v3_import_file' || !inp.files || !inp.files[0]) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result));
+          if (!parsed || !Array.isArray(parsed.entries)) {
+            showToast('ไฟล์ JSON ไม่ถูกต้อง');
+            return;
+          }
+          state = { ...createDefaultState(), ...parsed, entries: parsed.entries, activeTab: 'overview' };
+          saveState(state);
+          render();
+          showToast('นำเข้าข้อมูล JSON ต่อเนื่องสำเร็จ');
+        } catch (_) {
+          showToast('อ่านไฟล์ JSON ไม่สำเร็จ');
+        }
+      };
+      reader.readAsText(inp.files[0]);
+    });
+
+    rootEl.addEventListener('submit', (ev) => {
+      if (!ev.target || ev.target.id !== 'nmax_v3_login') return;
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      loginEmail = String(fd.get('email') || '').trim();
+      cloud.loginError = '';
+      window.nmaxFB.signIn(loginEmail, String(fd.get('password') || '')).catch((e) => {
+        cloud.loginError = e.code === 'auth/invalid-credential'
+          ? 'อีเมลหรือรหัสผ่านไม่ถูกต้อง'
+          : `เข้าสู่ระบบไม่สำเร็จ (${e.code || 'error'})`;
+        render();
+      });
+    });
+
+    function cloudPush() {
+      if (!cloud.user || !window.nmaxFB) return;
+      const key = JSON.stringify({ initialTank: state.initialTank, entries: state.entries });
+      if (key === lastSynced) return;
+      lastSynced = key;
+      const data = { ...JSON.parse(key), updatedAt: Date.now() };
+      window.nmaxFB.push(cloud.user.uid, data).catch((e) => {
+        lastSynced = '';
+        showToast(`ซิงค์ไม่สำเร็จ: ${e.code || e.message}`);
+      });
+    }
+
+    function attachCloud() {
+      const fb = window.nmaxFB;
+      cloud.ready = true;
+      fb.onUser((user) => {
+        cloud.user = user;
+        if (unsubWatch) { unsubWatch(); unsubWatch = null; }
+        if (user) {
+          unsubWatch = fb.watch(user.uid, (data, pending, err) => {
+            if (err) { showToast(`ซิงค์ไม่ได้: ${err.code || ''}`); return; }
+            if (data === null) { cloudPush(); return; }
+            if (pending) return;
+            if (Array.isArray(data.entries)) {
+              state.entries = data.entries;
+              if (data.initialTank) state.initialTank = String(data.initialTank);
+              lastSynced = JSON.stringify({ initialTank: state.initialTank, entries: state.entries });
+              saveLocalOnly(state);
+              render();
+            }
+          });
+        }
+        render();
+      });
+    }
+
+    if (window.nmaxFB) attachCloud();
+    else window.addEventListener('nmax-fb-ready', attachCloud, { once: true });
+    setTimeout(() => {
+      if (!cloud.ready) {
+        cloud.error = 'เชื่อมต่อ Firebase ไม่ได้ (ต้องต่อเน็ต) ลองรีเฟรชหน้านี้';
+        render();
+      }
+    }, 10000);
+
+    render();
+  })();
+  </script>
+</body>
+</html>
